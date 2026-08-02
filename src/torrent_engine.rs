@@ -5,17 +5,25 @@
 //! single-threaded and synchronous, so mutating operations (add/pause/resume/
 //! remove) are dispatched to that runtime as fire-and-forget tasks, while the UI
 //! polls [`TorrentEngine::snapshot`] once per tick to render current state.
+//!
+//! The set of tracked torrents is owned by the librqbit session itself, so the
+//! engine derives its view of the world from [`Session::with_torrents`] on every
+//! poll. This keeps the UI in sync automatically, including for torrents restored
+//! from persistence at startup.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use librqbit::api::TorrentIdOrHash;
-use librqbit::{AddTorrent, ManagedTorrent, Session, SessionOptions, TorrentStatsState};
+use librqbit::{
+    AddTorrent, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState,
+};
+use tokio::runtime::Runtime;
 
 /// librqbit's opaque per-session torrent identifier (a plain `usize`).
 type TorrentId = usize;
-use tokio::runtime::Runtime;
 
 use crate::config::AppConfig;
 
@@ -62,20 +70,11 @@ pub struct TorrentView {
     pub state: TorrentState,
 }
 
-/// A torrent tracked by the engine.
-struct Entry {
-    id: TorrentId,
-    info_hash: String,
-    name: String,
-    handle: Handle,
-}
-
 /// Manages a librqbit [`Session`] and the set of torrents added to it.
 pub struct TorrentEngine {
     /// Owns the async world; dropped last so background tasks stay alive.
     runtime: Runtime,
     session: Arc<Session>,
-    entries: Arc<Mutex<Vec<Entry>>>,
 }
 
 impl TorrentEngine {
@@ -95,6 +94,10 @@ impl TorrentEngine {
             disable_dht: !config.enable_dht,
             enable_upnp_port_forwarding: config.enable_upnp,
             listen_port_range: Some(config.listen_port..config.listen_port.saturating_add(100)),
+            // Persist the session so torrents (and their progress) are restored
+            // on the next launch. Uses librqbit's OS-specific data folder.
+            persistence: Some(SessionPersistenceConfig::Json { folder: None }),
+            fastresume: true,
             ..Default::default()
         };
 
@@ -116,11 +119,7 @@ impl TorrentEngine {
             .recv()
             .context("session initialization task did not report a result")??;
 
-        Ok(Self {
-            runtime,
-            session,
-            entries: Arc::new(Mutex::new(Vec::new())),
-        })
+        Ok(Self { runtime, session })
     }
 
     /// Add a torrent from a magnet URL or a path to a `.torrent` file.
@@ -129,7 +128,6 @@ impl TorrentEngine {
     /// librqbit has accepted it.
     pub fn add(&self, input: String) {
         let session = self.session.clone();
-        let entries = self.entries.clone();
 
         self.runtime.spawn(async move {
             let add = if is_magnet_or_hash(&input) {
@@ -144,34 +142,15 @@ impl TorrentEngine {
                 }
             };
 
-            match session.add_torrent(add, None).await {
-                Ok(response) => {
-                    if let Some(handle) = response.into_handle() {
-                        let id = handle.id();
-                        let info_hash = handle.info_hash().as_string();
-                        let name = handle
-                            .name()
-                            .unwrap_or_else(|| info_hash.clone());
-
-                        let mut entries = entries.lock().unwrap();
-                        if !entries.iter().any(|e| e.id == id) {
-                            entries.push(Entry {
-                                id,
-                                info_hash,
-                                name,
-                                handle,
-                            });
-                        }
-                    }
-                }
-                Err(err) => tracing::error!("failed to add torrent: {err:#}"),
+            if let Err(err) = session.add_torrent(add, None).await {
+                tracing::error!("failed to add torrent: {err:#}");
             }
         });
     }
 
     /// Pause a torrent by its info hash.
     pub fn pause(&self, info_hash: &str) {
-        if let Some(handle) = self.handle_for(info_hash) {
+        if let Some((_, handle)) = self.find(info_hash) {
             let session = self.session.clone();
             self.runtime.spawn(async move {
                 if let Err(err) = session.pause(&handle).await {
@@ -183,7 +162,7 @@ impl TorrentEngine {
 
     /// Resume a paused torrent by its info hash.
     pub fn resume(&self, info_hash: &str) {
-        if let Some(handle) = self.handle_for(info_hash) {
+        if let Some((_, handle)) = self.find(info_hash) {
             let session = self.session.clone();
             self.runtime.spawn(async move {
                 if let Err(err) = session.unpause(&handle).await {
@@ -195,12 +174,8 @@ impl TorrentEngine {
 
     /// Remove a torrent by its info hash. Downloaded files are left on disk.
     pub fn remove(&self, info_hash: &str) {
-        let id = {
-            let mut entries = self.entries.lock().unwrap();
-            match entries.iter().position(|e| e.info_hash == info_hash) {
-                Some(pos) => entries.remove(pos).id,
-                None => return,
-            }
+        let Some((id, _)) = self.find(info_hash) else {
+            return;
         };
 
         let session = self.session.clone();
@@ -211,67 +186,77 @@ impl TorrentEngine {
         });
     }
 
-    /// Return a snapshot of every tracked torrent for rendering.
+    /// Return a snapshot of every torrent the session is managing, ordered by
+    /// insertion so the UI list stays stable across ticks.
     pub fn snapshot(&self) -> Vec<TorrentView> {
-        let entries = self.entries.lock().unwrap();
-        entries
-            .iter()
-            .map(|entry| {
-                let stats = entry.handle.stats();
+        let mut views: Vec<(TorrentId, TorrentView)> = self.session.with_torrents(|torrents| {
+            torrents
+                .map(|(id, handle)| (id, view_from_handle(handle)))
+                .collect()
+        });
 
-                let progress = if stats.total_bytes > 0 {
-                    (stats.progress_bytes as f32 / stats.total_bytes as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-
-                let (download_rate, upload_rate, peers) = match &stats.live {
-                    Some(live) => (
-                        mibps_to_bytes(live.download_speed.mbps),
-                        mibps_to_bytes(live.upload_speed.mbps),
-                        live.snapshot.peer_stats.live as u32,
-                    ),
-                    None => (0, 0, 0),
-                };
-
-                let state = match stats.state {
-                    TorrentStatsState::Initializing => TorrentState::Initializing,
-                    TorrentStatsState::Paused => TorrentState::Paused,
-                    TorrentStatsState::Error => {
-                        TorrentState::Error(stats.error.clone().unwrap_or_default())
-                    }
-                    TorrentStatsState::Live => {
-                        if stats.finished {
-                            TorrentState::Seeding
-                        } else {
-                            TorrentState::Downloading
-                        }
-                    }
-                };
-
-                TorrentView {
-                    info_hash: entry.info_hash.clone(),
-                    name: entry.name.clone(),
-                    size: stats.total_bytes,
-                    downloaded: stats.progress_bytes,
-                    uploaded: stats.uploaded_bytes,
-                    download_rate,
-                    upload_rate,
-                    progress,
-                    peers,
-                    state,
-                }
-            })
-            .collect()
+        views.sort_by_key(|(id, _)| *id);
+        views.into_iter().map(|(_, view)| view).collect()
     }
 
-    /// Look up a torrent handle by info hash.
-    fn handle_for(&self, info_hash: &str) -> Option<Handle> {
-        let entries = self.entries.lock().unwrap();
-        entries
-            .iter()
-            .find(|e| e.info_hash == info_hash)
-            .map(|e| e.handle.clone())
+    /// Find a torrent's `(id, handle)` by its info hash.
+    fn find(&self, info_hash: &str) -> Option<(TorrentId, Handle)> {
+        self.session.with_torrents(|torrents| {
+            for (id, handle) in torrents {
+                if handle.info_hash().as_string() == info_hash {
+                    return Some((id, handle.clone()));
+                }
+            }
+            None
+        })
+    }
+}
+
+/// Build a [`TorrentView`] from a live librqbit torrent handle.
+fn view_from_handle(handle: &Handle) -> TorrentView {
+    let stats = handle.stats();
+    let info_hash = handle.info_hash().as_string();
+    let name = handle.name().unwrap_or_else(|| info_hash.clone());
+
+    let progress = if stats.total_bytes > 0 {
+        (stats.progress_bytes as f32 / stats.total_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let (download_rate, upload_rate, peers) = match &stats.live {
+        Some(live) => (
+            mibps_to_bytes(live.download_speed.mbps),
+            mibps_to_bytes(live.upload_speed.mbps),
+            live.snapshot.peer_stats.live as u32,
+        ),
+        None => (0, 0, 0),
+    };
+
+    let state = match stats.state {
+        TorrentStatsState::Initializing => TorrentState::Initializing,
+        TorrentStatsState::Paused => TorrentState::Paused,
+        TorrentStatsState::Error => TorrentState::Error(stats.error.clone().unwrap_or_default()),
+        TorrentStatsState::Live => {
+            if stats.finished {
+                TorrentState::Seeding
+            } else {
+                TorrentState::Downloading
+            }
+        }
+    };
+
+    TorrentView {
+        info_hash,
+        name,
+        size: stats.total_bytes,
+        downloaded: stats.progress_bytes,
+        uploaded: stats.uploaded_bytes,
+        download_rate,
+        upload_rate,
+        progress,
+        peers,
+        state,
     }
 }
 

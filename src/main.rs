@@ -1,11 +1,16 @@
 mod config;
 mod torrent_engine;
 
+use cosmic::app::context_drawer::{context_drawer, ContextDrawer};
 use cosmic::app::{Core, Settings, Task};
+use cosmic::dialog::file_chooser;
 use cosmic::iced::time::every;
 use cosmic::iced::{Alignment, Length, Subscription};
-use cosmic::widget::{button, column, container, progress_bar, row, scrollable, text, text_input};
-use cosmic::{executor, Application, Element};
+use cosmic::widget::{
+    button, column, container, progress_bar, row, scrollable, settings, text, text_input, toggler,
+};
+use cosmic::{executor, Application, ApplicationExt, Element};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use config::AppConfig;
@@ -29,12 +34,20 @@ struct CosmicTorrent {
     torrents: Vec<TorrentView>,
     /// The current input value for adding a new torrent.
     add_torrent_input: String,
+    /// The persisted application configuration.
+    config: AppConfig,
+    /// Whether the settings context drawer is open.
+    settings_open: bool,
+    /// Editable buffer for the download directory (applied on save).
+    form_download_dir: String,
+    /// Editable buffer for the listen port (applied on save).
+    form_port: String,
 }
 
 /// Messages that represent user actions or events in the application.
 #[derive(Clone, Debug)]
 enum Message {
-    /// Triggered to add a new torrent.
+    /// Triggered to add a new torrent from the text input.
     AddTorrent,
     /// Triggered when the add torrent input changes.
     AddTorrentInputChanged(String),
@@ -46,6 +59,26 @@ enum Message {
     RemoveTorrent(String),
     /// Triggered on a periodic timer tick to refresh torrent state.
     Tick,
+    /// Open the file chooser to add a `.torrent` file.
+    OpenFileDialog,
+    /// A file was chosen in the file dialog (its local path).
+    FileSelected(String),
+    /// The file dialog was cancelled or failed; nothing to do.
+    DialogClosed,
+    /// Toggle the settings context drawer.
+    ToggleSettings,
+    /// Close the settings context drawer.
+    CloseSettings,
+    /// The download-directory field changed.
+    ConfigDownloadDirChanged(String),
+    /// The listen-port field changed.
+    ConfigPortChanged(String),
+    /// The DHT toggle changed.
+    ConfigDhtToggled(bool),
+    /// The UPnP toggle changed.
+    ConfigUpnpToggled(bool),
+    /// Persist the edited settings to disk.
+    SaveSettings,
 }
 
 impl Application for CosmicTorrent {
@@ -74,6 +107,10 @@ impl Application for CosmicTorrent {
             engine,
             torrents: Vec::new(),
             add_torrent_input: String::new(),
+            form_download_dir: config.download_directory.display().to_string(),
+            form_port: config.listen_port.to_string(),
+            config,
+            settings_open: false,
         };
 
         (app, Task::none())
@@ -82,6 +119,26 @@ impl Application for CosmicTorrent {
     /// Event sources the application listens to. Drives periodic stat updates.
     fn subscription(&self) -> Subscription<Self::Message> {
         every(Duration::from_secs(1)).map(|_| Message::Tick)
+    }
+
+    /// Elements shown at the end of the header bar.
+    fn header_end(&self) -> Vec<Element<'_, Self::Message>> {
+        vec![
+            button::standard("Add file")
+                .on_press(Message::OpenFileDialog)
+                .into(),
+            button::standard("Settings")
+                .on_press(Message::ToggleSettings)
+                .into(),
+        ]
+    }
+
+    /// The settings panel, shown as a context drawer when open.
+    fn context_drawer(&self) -> Option<ContextDrawer<'_, Self::Message>> {
+        if !self.settings_open {
+            return None;
+        }
+        Some(context_drawer(self.settings_view(), Message::CloseSettings).title("Settings"))
     }
 
     /// Handles updates to the application state in response to messages.
@@ -109,6 +166,63 @@ impl Application for CosmicTorrent {
             Message::Tick => {
                 self.torrents = self.engine.snapshot();
             }
+            Message::OpenFileDialog => {
+                return cosmic::task::future(async move {
+                    let dialog = file_chooser::open::Dialog::new().title("Add a .torrent file");
+                    match dialog.open_file().await {
+                        Ok(response) => match response.url().to_file_path() {
+                            Ok(path) => Message::FileSelected(path.display().to_string()),
+                            Err(()) => Message::DialogClosed,
+                        },
+                        Err(file_chooser::Error::Cancelled) => Message::DialogClosed,
+                        Err(err) => {
+                            tracing::warn!("file dialog failed: {err}");
+                            Message::DialogClosed
+                        }
+                    }
+                });
+            }
+            Message::FileSelected(path) => {
+                self.engine.add(path);
+            }
+            Message::DialogClosed => {}
+            Message::ToggleSettings => {
+                self.settings_open = !self.settings_open;
+                if self.settings_open {
+                    // Refresh the editable buffers from the live config.
+                    self.form_download_dir = self.config.download_directory.display().to_string();
+                    self.form_port = self.config.listen_port.to_string();
+                }
+                self.set_show_context(self.settings_open);
+            }
+            Message::CloseSettings => {
+                self.settings_open = false;
+                self.set_show_context(false);
+            }
+            Message::ConfigDownloadDirChanged(value) => {
+                self.form_download_dir = value;
+            }
+            Message::ConfigPortChanged(value) => {
+                // Keep only digits so the field always parses.
+                self.form_port = value.chars().filter(char::is_ascii_digit).collect();
+            }
+            Message::ConfigDhtToggled(value) => {
+                self.config.enable_dht = value;
+            }
+            Message::ConfigUpnpToggled(value) => {
+                self.config.enable_upnp = value;
+            }
+            Message::SaveSettings => {
+                self.config.download_directory = PathBuf::from(self.form_download_dir.trim());
+                if let Ok(port) = self.form_port.parse::<u16>() {
+                    self.config.listen_port = port;
+                }
+                if let Err(err) = self.config.save() {
+                    tracing::error!("failed to save settings: {err}");
+                }
+                self.settings_open = false;
+                self.set_show_context(false);
+            }
         }
 
         Task::none()
@@ -130,15 +244,24 @@ impl Application for CosmicTorrent {
             .spacing(10)
             .align_y(Alignment::Center);
 
-        let mut torrent_list = column().spacing(10);
-
-        for torrent in &self.torrents {
-            torrent_list = torrent_list.push(view_torrent(torrent));
-        }
+        let body: Element<'_, Message> = if self.torrents.is_empty() {
+            container(
+                text("No torrents yet. Paste a magnet link above, or use “Add file”.").size(14),
+            )
+            .center_x(Length::Fill)
+            .padding(40)
+            .into()
+        } else {
+            let mut torrent_list = column().spacing(10);
+            for torrent in &self.torrents {
+                torrent_list = torrent_list.push(view_torrent(torrent));
+            }
+            scrollable(torrent_list).height(Length::Fill).into()
+        };
 
         let content = column()
             .push(add_section)
-            .push(scrollable(torrent_list).height(Length::Fill))
+            .push(body)
             .spacing(20)
             .padding(20);
 
@@ -146,6 +269,44 @@ impl Application for CosmicTorrent {
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
+    }
+}
+
+impl CosmicTorrent {
+    /// Build the settings panel shown in the context drawer.
+    fn settings_view(&self) -> Element<'_, Message> {
+        let network = settings::section()
+            .title("Network")
+            .add(
+                settings::item("Enable DHT", toggler(self.config.enable_dht).on_toggle(Message::ConfigDhtToggled)),
+            )
+            .add(settings::item(
+                "Enable UPnP port forwarding",
+                toggler(self.config.enable_upnp).on_toggle(Message::ConfigUpnpToggled),
+            ))
+            .add(settings::item(
+                "Listen port",
+                text_input("6881", &self.form_port)
+                    .on_input(Message::ConfigPortChanged)
+                    .width(Length::Fixed(120.0)),
+            ));
+
+        let storage = settings::section().title("Storage").add(settings::item(
+            "Download directory",
+            text_input("~/Downloads/CosmicTorrent", &self.form_download_dir)
+                .on_input(Message::ConfigDownloadDirChanged)
+                .width(Length::Fixed(260.0)),
+        ));
+
+        settings::view_column(vec![
+            storage.into(),
+            network.into(),
+            text("Changes to the download directory and network settings take effect the next time the app starts.")
+                .size(12)
+                .into(),
+            button::suggested("Save").on_press(Message::SaveSettings).into(),
+        ])
+        .into()
     }
 }
 
