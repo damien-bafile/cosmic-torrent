@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub download_directory: PathBuf,
     pub upload_limit: Option<u64>, // KB/s, None for unlimited
@@ -64,7 +64,28 @@ impl AppConfig {
         let config_path = config_dir.join("config.toml");
         let content = toml::to_string_pretty(self)?;
         std::fs::write(&config_path, content)?;
-        
+
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppConfig;
+
+    #[test]
+    fn config_toml_round_trip() {
+        let config = AppConfig::default();
+        let serialized = toml::to_string_pretty(&config).expect("serialize");
+        let deserialized: AppConfig = toml::from_str(&serialized).expect("deserialize");
+        assert_eq!(config, deserialized);
+    }
+
+    #[test]
+    fn defaults_are_sane() {
+        let config = AppConfig::default();
+        assert_eq!(config.listen_port, 6881);
+        assert!(config.enable_dht);
+        assert!(config.max_torrents > 0);
     }
 }
