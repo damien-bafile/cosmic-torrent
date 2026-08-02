@@ -11,11 +11,13 @@
 //! poll. This keeps the UI in sync automatically, including for torrents restored
 //! from persistence at startup.
 
+use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use librqbit::api::TorrentIdOrHash;
+use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
     TorrentStatsState,
@@ -75,6 +77,9 @@ pub struct TorrentEngine {
     /// Owns the async world; dropped last so background tasks stay alive.
     runtime: Runtime,
     session: Arc<Session>,
+    /// Seed-ratio limit (upload/download). `None` disables the limit.
+    /// Enforced by the engine since librqbit has no native seed-ratio handling.
+    seed_ratio_limit: Mutex<Option<f32>>,
 }
 
 impl TorrentEngine {
@@ -98,6 +103,7 @@ impl TorrentEngine {
             // on the next launch. Uses librqbit's OS-specific data folder.
             persistence: Some(SessionPersistenceConfig::Json { folder: None }),
             fastresume: true,
+            ratelimits: limits_from_config(config),
             ..Default::default()
         };
 
@@ -119,7 +125,57 @@ impl TorrentEngine {
             .recv()
             .context("session initialization task did not report a result")??;
 
-        Ok(Self { runtime, session })
+        Ok(Self {
+            runtime,
+            session,
+            seed_ratio_limit: Mutex::new(config.seed_ratio_limit),
+        })
+    }
+
+    /// Apply configuration that can take effect on a running session: bandwidth
+    /// limits (applied live) and the seed-ratio limit used by the engine.
+    pub fn apply_config(&self, config: &AppConfig) {
+        let limits = limits_from_config(config);
+        self.session.ratelimits.set_upload_bps(limits.upload_bps);
+        self.session.ratelimits.set_download_bps(limits.download_bps);
+        *self.seed_ratio_limit.lock().unwrap() = config.seed_ratio_limit;
+    }
+
+    /// Pause any finished torrent whose upload/download ratio has reached the
+    /// configured seed-ratio limit. Called once per tick.
+    pub fn enforce_seed_ratio(&self) {
+        let ratio_limit = match *self.seed_ratio_limit.lock().unwrap() {
+            Some(limit) if limit > 0.0 => limit,
+            _ => return,
+        };
+
+        let to_pause: Vec<Handle> = self.session.with_torrents(|torrents| {
+            let mut over_ratio = Vec::new();
+            for (_, handle) in torrents {
+                let stats = handle.stats();
+                // Only actively-seeding torrents are candidates.
+                if !stats.finished || !matches!(stats.state, TorrentStatsState::Live) {
+                    continue;
+                }
+                if stats.progress_bytes == 0 {
+                    continue;
+                }
+                let ratio = stats.uploaded_bytes as f32 / stats.progress_bytes as f32;
+                if ratio >= ratio_limit {
+                    over_ratio.push(handle.clone());
+                }
+            }
+            over_ratio
+        });
+
+        for handle in to_pause {
+            let session = self.session.clone();
+            self.runtime.spawn(async move {
+                if let Err(err) = session.pause(&handle).await {
+                    tracing::warn!("failed to pause torrent at seed-ratio limit: {err:#}");
+                }
+            });
+        }
     }
 
     /// Add a torrent from a magnet URL or a path to a `.torrent` file.
@@ -270,6 +326,21 @@ fn mibps_to_bytes(mibps: f64) -> u64 {
     (mibps * 1024.0 * 1024.0).max(0.0) as u64
 }
 
+/// Build librqbit rate limits from the app config's KB/s limits.
+fn limits_from_config(config: &AppConfig) -> LimitsConfig {
+    LimitsConfig {
+        upload_bps: kbps_to_bps(config.upload_limit),
+        download_bps: kbps_to_bps(config.download_limit),
+    }
+}
+
+/// Convert an optional KB/s limit into librqbit's `Option<NonZeroU32>` bytes/s.
+/// `None` (or zero) means unlimited.
+fn kbps_to_bps(kbps: Option<u64>) -> Option<NonZeroU32> {
+    let bytes = kbps?.saturating_mul(1024).min(u32::MAX as u64) as u32;
+    NonZeroU32::new(bytes)
+}
+
 /// The default download directory, mirroring [`AppConfig`]'s default.
 #[allow(dead_code)]
 pub fn default_download_dir() -> PathBuf {
@@ -308,5 +379,15 @@ mod tests {
         assert_eq!(mibps_to_bytes(0.0), 0);
         // Negative (shouldn't happen) is clamped to zero rather than wrapping.
         assert_eq!(mibps_to_bytes(-5.0), 0);
+    }
+
+    #[test]
+    fn converts_kbps_limits_to_bps() {
+        // 100 KB/s -> 102400 bytes/s.
+        assert_eq!(kbps_to_bps(Some(100)).map(|n| n.get()), Some(102_400));
+        // Unlimited stays unlimited.
+        assert_eq!(kbps_to_bps(None), None);
+        // Zero is treated as unlimited (NonZeroU32::new(0) == None).
+        assert_eq!(kbps_to_bps(Some(0)), None);
     }
 }

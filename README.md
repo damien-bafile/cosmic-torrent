@@ -59,13 +59,22 @@ The application is structured with:
 - `config.rs` — `AppConfig`, loaded from / saved to the platform config
   directory as TOML.
 
+## Settings
+
+Open **Settings** from the header bar to edit:
+
+- Download directory and listen port (applied on next launch)
+- DHT and UPnP toggles (applied on next launch)
+- Upload / download bandwidth limits in KB/s (applied immediately)
+- Seed-ratio limit — seeding torrents are paused once they reach it (applied immediately)
+
+Settings are persisted to the platform config directory as TOML.
+
 ## Roadmap
 
-- Settings UI to edit `AppConfig` (download dir, port, DHT/UPnP, rate limits)
-- File picker for adding `.torrent` files (xdg-portal)
 - Per-file progress and priorities
-- Bandwidth limiting and seed-ratio enforcement wired to the engine
-- Session persistence / fastresume across restarts
+- Choosing the download directory with a folder picker
+- RSS feeds and scheduling
 
 ## Dependencies
 

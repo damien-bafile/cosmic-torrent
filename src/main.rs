@@ -42,6 +42,12 @@ struct CosmicTorrent {
     form_download_dir: String,
     /// Editable buffer for the listen port (applied on save).
     form_port: String,
+    /// Editable buffer for the upload limit in KB/s (empty = unlimited).
+    form_upload_limit: String,
+    /// Editable buffer for the download limit in KB/s (empty = unlimited).
+    form_download_limit: String,
+    /// Editable buffer for the seed-ratio limit (empty = no limit).
+    form_seed_ratio: String,
 }
 
 /// Messages that represent user actions or events in the application.
@@ -77,6 +83,12 @@ enum Message {
     ConfigDhtToggled(bool),
     /// The UPnP toggle changed.
     ConfigUpnpToggled(bool),
+    /// The upload-limit field changed.
+    ConfigUploadLimitChanged(String),
+    /// The download-limit field changed.
+    ConfigDownloadLimitChanged(String),
+    /// The seed-ratio field changed.
+    ConfigSeedRatioChanged(String),
     /// Persist the edited settings to disk.
     SaveSettings,
 }
@@ -109,6 +121,15 @@ impl Application for CosmicTorrent {
             add_torrent_input: String::new(),
             form_download_dir: config.download_directory.display().to_string(),
             form_port: config.listen_port.to_string(),
+            form_upload_limit: config.upload_limit.map(|v| v.to_string()).unwrap_or_default(),
+            form_download_limit: config
+                .download_limit
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            form_seed_ratio: config
+                .seed_ratio_limit
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
             config,
             settings_open: false,
         };
@@ -165,6 +186,7 @@ impl Application for CosmicTorrent {
             }
             Message::Tick => {
                 self.torrents = self.engine.snapshot();
+                self.engine.enforce_seed_ratio();
             }
             Message::OpenFileDialog => {
                 return cosmic::task::future(async move {
@@ -192,6 +214,12 @@ impl Application for CosmicTorrent {
                     // Refresh the editable buffers from the live config.
                     self.form_download_dir = self.config.download_directory.display().to_string();
                     self.form_port = self.config.listen_port.to_string();
+                    self.form_upload_limit =
+                        self.config.upload_limit.map(|v| v.to_string()).unwrap_or_default();
+                    self.form_download_limit =
+                        self.config.download_limit.map(|v| v.to_string()).unwrap_or_default();
+                    self.form_seed_ratio =
+                        self.config.seed_ratio_limit.map(|v| v.to_string()).unwrap_or_default();
                 }
                 self.set_show_context(self.settings_open);
             }
@@ -212,14 +240,34 @@ impl Application for CosmicTorrent {
             Message::ConfigUpnpToggled(value) => {
                 self.config.enable_upnp = value;
             }
+            Message::ConfigUploadLimitChanged(value) => {
+                self.form_upload_limit = value.chars().filter(char::is_ascii_digit).collect();
+            }
+            Message::ConfigDownloadLimitChanged(value) => {
+                self.form_download_limit = value.chars().filter(char::is_ascii_digit).collect();
+            }
+            Message::ConfigSeedRatioChanged(value) => {
+                // Allow digits and a single decimal point.
+                self.form_seed_ratio = value
+                    .chars()
+                    .filter(|c| c.is_ascii_digit() || *c == '.')
+                    .collect();
+            }
             Message::SaveSettings => {
                 self.config.download_directory = PathBuf::from(self.form_download_dir.trim());
                 if let Ok(port) = self.form_port.parse::<u16>() {
                     self.config.listen_port = port;
                 }
+                self.config.upload_limit = parse_optional(&self.form_upload_limit);
+                self.config.download_limit = parse_optional(&self.form_download_limit);
+                self.config.seed_ratio_limit = parse_optional(&self.form_seed_ratio);
+
                 if let Err(err) = self.config.save() {
                     tracing::error!("failed to save settings: {err}");
                 }
+                // Bandwidth limits and the seed-ratio limit apply immediately.
+                self.engine.apply_config(&self.config);
+
                 self.settings_open = false;
                 self.set_show_context(false);
             }
@@ -298,15 +346,47 @@ impl CosmicTorrent {
                 .width(Length::Fixed(260.0)),
         ));
 
+        let limits = settings::section()
+            .title("Limits")
+            .add(settings::item(
+                "Upload limit (KB/s, blank = unlimited)",
+                text_input("unlimited", &self.form_upload_limit)
+                    .on_input(Message::ConfigUploadLimitChanged)
+                    .width(Length::Fixed(120.0)),
+            ))
+            .add(settings::item(
+                "Download limit (KB/s, blank = unlimited)",
+                text_input("unlimited", &self.form_download_limit)
+                    .on_input(Message::ConfigDownloadLimitChanged)
+                    .width(Length::Fixed(120.0)),
+            ))
+            .add(settings::item(
+                "Seed-ratio limit (blank = none)",
+                text_input("2.0", &self.form_seed_ratio)
+                    .on_input(Message::ConfigSeedRatioChanged)
+                    .width(Length::Fixed(120.0)),
+            ));
+
         settings::view_column(vec![
             storage.into(),
             network.into(),
-            text("Changes to the download directory and network settings take effect the next time the app starts.")
+            limits.into(),
+            text("Bandwidth and seed-ratio limits apply immediately. The download directory and network settings take effect the next time the app starts.")
                 .size(12)
                 .into(),
             button::suggested("Save").on_press(Message::SaveSettings).into(),
         ])
         .into()
+    }
+}
+
+/// Parse a trimmed numeric string into `Some(T)`, or `None` when blank/invalid.
+fn parse_optional<T: std::str::FromStr>(value: &str) -> Option<T> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        trimmed.parse().ok()
     }
 }
 
