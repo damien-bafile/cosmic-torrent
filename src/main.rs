@@ -1,19 +1,20 @@
+mod config;
 mod torrent_engine;
 
-use cosmic::prelude::*;
-use cosmic::widget::container;
+use cosmic::app::{Core, Settings, Task};
+use cosmic::iced::time::every;
+use cosmic::iced::{Alignment, Length, Subscription};
+use cosmic::widget::{button, column, container, progress_bar, row, scrollable, text, text_input};
+use cosmic::{executor, Application, Element};
 use std::collections::HashMap;
+use std::time::Duration;
 
-fn main() -> cosmic::iced::Result {
-    env_logger::init();
-    cosmic::action::app("Cosmic Torrent")
-        .title("Cosmic Torrent")
-        .size(800, 600)
-        .run(
-            CosmicTorrent::new,
-            CosmicTorrent::update,
-            CosmicTorrent::view,
-        )
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _ = tracing_subscriber::fmt::try_init();
+
+    let settings = Settings::default().size(cosmic::iced::Size::new(800.0, 600.0));
+    cosmic::app::run::<CosmicTorrent>(settings, ())?;
+    Ok(())
 }
 
 /// Represents a torrent with its metadata and status.
@@ -34,7 +35,7 @@ struct Torrent {
 }
 
 /// The possible statuses for a torrent.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum TorrentStatus {
     /// The torrent is currently downloading.
     Downloading,
@@ -50,8 +51,10 @@ enum TorrentStatus {
 
 /// The main application state for Cosmic Torrent.
 struct CosmicTorrent {
-    /// A map of torrent identifiers to their corresponding Torrent structs.
-    torrents: std::collections::HashMap<String, Torrent>,
+    /// Libcosmic application core.
+    core: Core,
+    /// A map of torrent identifiers to their corresponding [`Torrent`] structs.
+    torrents: HashMap<String, Torrent>,
     /// The current input value for adding a new torrent.
     add_torrent_input: String,
 }
@@ -73,24 +76,43 @@ enum Message {
     Tick,
 }
 
-impl CosmicTorrent {
+impl Application for CosmicTorrent {
+    type Executor = executor::Default;
+    type Flags = ();
+    type Message = Message;
+
+    const APP_ID: &'static str = "com.system76.CosmicTorrent";
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
     /// Creates a new instance of the application state and an initial task.
-    fn new() -> (Self, Task<Message>) {
-        (
-            CosmicTorrent {
-                torrents: HashMap::new(),
-                add_torrent_input: String::new(),
-            },
-            Task::none(),
-        )
+    fn init(core: Core, _flags: Self::Flags) -> (Self, Task<Self::Message>) {
+        let app = CosmicTorrent {
+            core,
+            torrents: HashMap::new(),
+            add_torrent_input: String::new(),
+        };
+
+        (app, Task::none())
+    }
+
+    /// Event sources the application listens to. Drives the periodic stat updates.
+    fn subscription(&self) -> Subscription<Self::Message> {
+        every(Duration::from_secs(1)).map(|_| Message::Tick)
     }
 
     /// Handles updates to the application state in response to messages.
-    fn update(&mut self, message: Message) {
+    fn update(&mut self, message: Self::Message) -> Task<Self::Message> {
         match message {
             Message::AddTorrent => {
                 if !self.add_torrent_input.is_empty() {
-                    // Here you would parse the magnet link or .torrent file
+                    // Here you would parse the magnet link or .torrent file.
                     let torrent = Torrent {
                         name: format!("Torrent {}", self.torrents.len() + 1),
                         size: 1024 * 1024 * 100, // 100MB example
@@ -121,9 +143,9 @@ impl CosmicTorrent {
                 self.torrents.remove(&id);
             }
             Message::Tick => {
-                // Update torrent progress and speeds
+                // Update torrent progress and speeds.
                 for torrent in self.torrents.values_mut() {
-                    if matches!(torrent.status, TorrentStatus::Downloading) {
+                    if torrent.status == TorrentStatus::Downloading {
                         torrent.progress = (torrent.progress + 0.01).min(1.0);
                         torrent.download_speed = (torrent.download_speed + 1024) % (1024 * 100);
                         if torrent.progress >= 1.0 {
@@ -133,23 +155,27 @@ impl CosmicTorrent {
                 }
             }
         }
+
+        Task::none()
     }
 
     /// Returns the UI representation of the application state.
-    fn view(&self) -> Element<Message> {
-        let add_section = row![
-            text_input(
-                "Enter magnet link or torrent file path",
-                &self.add_torrent_input
+    fn view(&self) -> Element<'_, Self::Message> {
+        let add_section = row()
+            .push(
+                text_input(
+                    "Enter magnet link or torrent file path",
+                    &self.add_torrent_input,
+                )
+                .on_input(Message::AddTorrentInputChanged)
+                .on_submit(|_| Message::AddTorrent)
+                .width(Length::Fill),
             )
-            .on_input(Message::AddTorrentInputChanged)
-            .width(Length::Fill),
-            button("Add Torrent").on_press(Message::AddTorrent)
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
+            .push(button::suggested("Add Torrent").on_press(Message::AddTorrent))
+            .spacing(10)
+            .align_y(Alignment::Center);
 
-        let mut torrent_list = column![].spacing(10);
+        let mut torrent_list = column().spacing(10);
 
         for (id, torrent) in &self.torrents {
             let status_text = match &torrent.status {
@@ -158,41 +184,52 @@ impl CosmicTorrent {
                 }
                 TorrentStatus::Seeding => "Seeding".to_string(),
                 TorrentStatus::Paused => "Paused".to_string(),
-                TorrentStatus::Error(err) => format!("Error: {}", err),
+                TorrentStatus::Error(err) => format!("Error: {err}"),
                 TorrentStatus::Completed => "Completed".to_string(),
             };
 
-            let torrent_row = row![
-                column![
-                    text(&torrent.name).size(16),
+            let details = column()
+                .push(text(torrent.name.clone()).size(16))
+                .push(
                     text(format!(
                         "Size: {:.1} MB",
                         torrent.size as f64 / (1024.0 * 1024.0)
                     ))
                     .size(12),
-                    text(status_text).size(12),
+                )
+                .push(text(status_text).size(12))
+                .push(progress_bar(0.0..=1.0, torrent.progress).height(Length::Fixed(8.0)))
+                .push(
                     text(format!(
                         "↓ {:.1} KB/s ↑ {:.1} KB/s",
                         torrent.download_speed as f64 / 1024.0,
                         torrent.upload_speed as f64 / 1024.0
                     ))
-                    .size(10)
-                ]
-                .width(Length::Fill),
-                row![
-                    button("Pause").on_press(Message::PauseTorrent(id.clone())),
-                    button("Resume").on_press(Message::ResumeTorrent(id.clone())),
-                    button("Remove").on_press(Message::RemoveTorrent(id.clone()))
-                ]
-                .spacing(5)
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
+                    .size(10),
+                )
+                .spacing(4)
+                .width(Length::Fill);
+
+            let controls = row()
+                .push(button::standard("Pause").on_press(Message::PauseTorrent(id.clone())))
+                .push(button::standard("Resume").on_press(Message::ResumeTorrent(id.clone())))
+                .push(button::destructive("Remove").on_press(Message::RemoveTorrent(id.clone())))
+                .spacing(5);
+
+            let torrent_row = row()
+                .push(details)
+                .push(controls)
+                .spacing(10)
+                .align_y(Alignment::Center);
 
             torrent_list = torrent_list.push(torrent_row);
         }
 
-        let content = column![add_section, torrent_list].spacing(20).padding(20);
+        let content = column()
+            .push(add_section)
+            .push(scrollable(torrent_list))
+            .spacing(20)
+            .padding(20);
 
         container(content)
             .width(Length::Fill)
