@@ -1,320 +1,393 @@
-use lava_torrent::torrent::v1::Torrent;
-use std::collections::HashMap;
-use std::fs;
+//! BitTorrent engine backed by [`librqbit`].
+//!
+//! [`TorrentEngine`] owns a dedicated multi-threaded Tokio runtime on which the
+//! librqbit [`Session`] and all of its background work run. The libcosmic UI is
+//! single-threaded and synchronous, so mutating operations (add/pause/resume/
+//! remove) are dispatched to that runtime as fire-and-forget tasks, while the UI
+//! polls [`TorrentEngine::snapshot`] once per tick to render current state.
+//!
+//! The set of tracked torrents is owned by the librqbit session itself, so the
+//! engine derives its view of the world from [`Session::with_torrents`] on every
+//! poll. This keeps the UI in sync automatically, including for torrents restored
+//! from persistence at startup.
+
+use std::num::NonZeroU32;
 use std::path::PathBuf;
-use tokio::sync::mpsc;
-use url::Url;
+use std::sync::{Arc, Mutex};
 
-/// Metadata and file information for a torrent.
-#[derive(Debug, Clone)]
-pub struct TorrentInfo {
-    /// The display name of the torrent.
-    pub name: String,
-    /// Total size of the torrent in bytes.
-    pub size: u64,
-    /// The info hash (hex-encoded) of the torrent.
+use anyhow::Context as _;
+use librqbit::api::TorrentIdOrHash;
+use librqbit::limits::LimitsConfig;
+use librqbit::{
+    AddTorrent, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStatsState,
+};
+use tokio::runtime::Runtime;
+
+/// librqbit's opaque per-session torrent identifier (a plain `usize`).
+type TorrentId = usize;
+
+use crate::config::AppConfig;
+
+/// A cheap, cloneable handle to a librqbit-managed torrent.
+type Handle = Arc<ManagedTorrent>;
+
+/// The lifecycle state of a torrent, as surfaced to the UI.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TorrentState {
+    /// Metadata is being resolved / files are being checked.
+    Initializing,
+    /// Actively downloading from peers.
+    Downloading,
+    /// Download finished; uploading to peers.
+    Seeding,
+    /// Paused by the user.
+    Paused,
+    /// The torrent is in an error state.
+    Error(String),
+}
+
+/// An immutable snapshot of a torrent's state for a single UI frame.
+#[derive(Clone, Debug)]
+pub struct TorrentView {
+    /// Hex-encoded info hash; the stable identity used by the UI.
     pub info_hash: String,
-    /// List of announce (tracker) URLs.
-    pub announce_urls: Vec<String>,
-    /// List of files contained in the torrent.
-    pub files: Vec<FileInfo>,
-}
-
-/// Information about a single file in a torrent.
-#[derive(Debug, Clone)]
-pub struct FileInfo {
-    /// The file path relative to the torrent root.
-    pub path: PathBuf,
-    /// The file size in bytes.
+    /// Display name.
+    pub name: String,
+    /// Total size in bytes (0 until metadata is known).
     pub size: u64,
-}
-
-/// Download/upload statistics and progress for a torrent.
-#[derive(Debug, Clone)]
-pub struct TorrentStats {
-    /// Total bytes downloaded.
+    /// Bytes downloaded and verified.
     pub downloaded: u64,
-    /// Total bytes uploaded.
+    /// Bytes uploaded to peers.
     pub uploaded: u64,
     /// Current download rate in bytes per second.
     pub download_rate: u64,
     /// Current upload rate in bytes per second.
     pub upload_rate: u64,
-    /// Download progress (0.0 to 1.0).
+    /// Download progress in the range `0.0..=1.0`.
     pub progress: f32,
-    /// Number of connected peers.
+    /// Number of currently connected peers.
     pub peers: u32,
-    /// Number of connected seeds.
-    pub seeds: u32,
+    /// Current lifecycle state.
+    pub state: TorrentState,
 }
 
-/// Events emitted by the torrent engine to notify about state changes.
-#[derive(Debug, Clone)]
-pub enum TorrentEvent {
-    /// A torrent was added (info_hash, info).
-    Added(String, TorrentInfo),
-    /// Progress update for a torrent (info_hash, stats).
-    Progress(String, TorrentStats),
-    /// Torrent download completed (info_hash).
-    Completed(String),
-    /// An error occurred (info_hash, error message).
-    Error(String, String),
-    /// Torrent was paused (info_hash).
-    Paused(String),
-    /// Torrent was resumed (info_hash).
-    Resumed(String),
-}
-
-/// Main engine for managing torrents and their state.
+/// Manages a librqbit [`Session`] and the set of torrents added to it.
 pub struct TorrentEngine {
-    /// Channel for sending events to the UI or other consumers.
-    event_sender: mpsc::UnboundedSender<TorrentEvent>,
-    /// Map of info_hash to torrent handles.
-    torrents: HashMap<String, TorrentHandle>,
-    /// Default download path for torrent data.
-    download_path: PathBuf,
-}
-
-/// Internal handle for a managed torrent.
-struct TorrentHandle {
-    /// Torrent metadata and file info.
-    info: TorrentInfo,
-    /// Current statistics for the torrent.
-    stats: TorrentStats,
-    /// Whether the torrent is paused.
-    paused: bool,
+    /// Owns the async world; dropped last so background tasks stay alive.
+    runtime: Runtime,
+    session: Arc<Session>,
+    /// Seed-ratio limit (upload/download). `None` disables the limit.
+    /// Enforced by the engine since librqbit has no native seed-ratio handling.
+    seed_ratio_limit: Mutex<Option<f32>>,
 }
 
 impl TorrentEngine {
-    /// Create a new torrent engine and event receiver.
-    pub fn new() -> (Self, mpsc::UnboundedReceiver<TorrentEvent>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-
-        // Set default download path
-        let download_path = dirs::download_dir()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp")));
-
-        (
-            Self {
-                event_sender: tx,
-                torrents: HashMap::new(),
-                download_path,
-            },
-            rx,
-        )
-    }
-
-    /// Add a torrent from a magnet URL.
+    /// Create a new engine, building a librqbit session from `config`.
     ///
-    /// Returns the info hash on success.
-    pub async fn add_magnet(&mut self, magnet_url: &str) -> Result<String, String> {
-        // Parse magnet URL
-        let url = Url::parse(magnet_url).map_err(|e| format!("Invalid magnet URL: {}", e))?;
+    /// This blocks the calling thread until the session is initialized, but does
+    /// so via a plain channel rather than `block_on`, so it is safe to call from
+    /// within another async runtime (such as the one driving the UI).
+    pub fn new(config: &AppConfig) -> anyhow::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .context("failed to build tokio runtime")?;
 
-        if url.scheme() != "magnet" {
-            return Err("Not a magnet URL".to_string());
+        let opts = SessionOptions {
+            disable_dht: !config.enable_dht,
+            enable_upnp_port_forwarding: config.enable_upnp,
+            listen_port_range: Some(config.listen_port..config.listen_port.saturating_add(100)),
+            // Persist the session so torrents (and their progress) are restored
+            // on the next launch. Uses librqbit's OS-specific data folder.
+            persistence: Some(SessionPersistenceConfig::Json { folder: None }),
+            fastresume: true,
+            ratelimits: limits_from_config(config),
+            ..Default::default()
+        };
+
+        let download_dir = config.download_directory.clone();
+
+        // Ensure the download directory exists before handing it to librqbit.
+        if let Err(err) = std::fs::create_dir_all(&download_dir) {
+            tracing::warn!("could not create download directory {download_dir:?}: {err}");
         }
 
-        // Extract info hash from magnet URL
-        let info_hash = self.extract_info_hash(&url)?;
+        // Initialize the session on the owned runtime and hand the result back
+        // over a std channel. This avoids nesting `block_on` inside whatever
+        // runtime happens to be driving the caller.
+        let (tx, rx) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let _ = tx.send(Session::new_with_opts(download_dir, opts).await);
+        });
+        let session = rx
+            .recv()
+            .context("session initialization task did not report a result")??;
 
-        // Create mock torrent info for demo
-        let torrent_info: TorrentInfo = TorrentInfo {
-            name: format!("Torrent {}", info_hash),
-            size: 1024 * 1024 * 100, // 100MB
-            info_hash: info_hash.clone(),
-            announce_urls: vec!["http://tracker.example.com:8080/announce".to_string()],
-            files: vec![FileInfo {
-                path: PathBuf::from("example_file.txt"),
-                size: 1024 * 1024 * 100,
-            }],
-        };
-
-        let stats: TorrentStats = TorrentStats {
-            downloaded: 0,
-            uploaded: 0,
-            download_rate: 0,
-            upload_rate: 0,
-            progress: 0.0,
-            peers: 0,
-            seeds: 0,
-        };
-
-        let handle = TorrentHandle {
-            info: torrent_info.clone(),
-            stats,
-            paused: false,
-        };
-
-        self.torrents.insert(info_hash.clone(), handle);
-
-        // Send event
-        let _ = self
-            .event_sender
-            .send(TorrentEvent::Added(info_hash.clone(), torrent_info));
-
-        Ok(info_hash)
+        Ok(Self {
+            runtime,
+            session,
+            seed_ratio_limit: Mutex::new(config.seed_ratio_limit),
+        })
     }
 
-    /// Add a torrent from a .torrent file.
-    ///
-    /// Returns the info hash on success.
-    pub async fn add_torrent_file(&mut self, file_path: &str) -> Result<String, String> {
-        // Parse .torrent file using lava_torrent
-        let torrent_data =
-            fs::read(file_path).map_err(|e| format!("Failed to read torrent file: {}", e))?;
+    /// Apply configuration that can take effect on a running session: bandwidth
+    /// limits (applied live) and the seed-ratio limit used by the engine.
+    pub fn apply_config(&self, config: &AppConfig) {
+        let limits = limits_from_config(config);
+        self.session.ratelimits.set_upload_bps(limits.upload_bps);
+        self.session.ratelimits.set_download_bps(limits.download_bps);
+        *self.seed_ratio_limit.lock().unwrap() = config.seed_ratio_limit;
+    }
 
-        let torrent = Torrent::read_from_bytes(&torrent_data)
-            .map_err(|e| format!("Failed to parse torrent file: {}", e))?;
-
-        // Calculate info hash
-        let info_hash = hex::encode(torrent.info_hash());
-
-        // Extract file information
-        let files = if let Some(files) = torrent.files.as_ref() {
-            files
-                .iter()
-                .map(|file| FileInfo {
-                    path: PathBuf::from(&file.path.join("/")),
-                    size: file.length as u64,
-                })
-                .collect()
-        } else {
-            // Single file torrent
-            vec![FileInfo {
-                path: PathBuf::from(&torrent.name),
-                size: torrent.length as u64,
-            }]
+    /// Pause any finished torrent whose upload/download ratio has reached the
+    /// configured seed-ratio limit. Called once per tick.
+    pub fn enforce_seed_ratio(&self) {
+        let ratio_limit = match *self.seed_ratio_limit.lock().unwrap() {
+            Some(limit) if limit > 0.0 => limit,
+            _ => return,
         };
 
-        let total_size = files.iter().map(|f| f.size).sum();
-
-        let torrent_info = TorrentInfo {
-            name: torrent.name.clone(),
-            size: total_size,
-            info_hash: info_hash.clone(),
-            announce_urls: {
-                let mut urls = vec![];
-                if let Some(announce) = &torrent.announce {
-                    urls.push(announce.clone());
+        let to_pause: Vec<Handle> = self.session.with_torrents(|torrents| {
+            let mut over_ratio = Vec::new();
+            for (_, handle) in torrents {
+                let stats = handle.stats();
+                // Only actively-seeding torrents are candidates.
+                if !stats.finished || !matches!(stats.state, TorrentStatsState::Live) {
+                    continue;
                 }
-                if let Some(announce_list) = &torrent.announce_list {
-                    for tier in announce_list {
-                        for url in tier {
-                            urls.push(url.clone());
-                        }
+                if stats.progress_bytes == 0 {
+                    continue;
+                }
+                let ratio = stats.uploaded_bytes as f32 / stats.progress_bytes as f32;
+                if ratio >= ratio_limit {
+                    over_ratio.push(handle.clone());
+                }
+            }
+            over_ratio
+        });
+
+        for handle in to_pause {
+            let session = self.session.clone();
+            self.runtime.spawn(async move {
+                if let Err(err) = session.pause(&handle).await {
+                    tracing::warn!("failed to pause torrent at seed-ratio limit: {err:#}");
+                }
+            });
+        }
+    }
+
+    /// Add a torrent from a magnet URL or a path to a `.torrent` file.
+    ///
+    /// Runs asynchronously; the torrent appears in [`Self::snapshot`] once
+    /// librqbit has accepted it.
+    pub fn add(&self, input: String) {
+        let session = self.session.clone();
+
+        self.runtime.spawn(async move {
+            let add = if is_magnet_or_hash(&input) {
+                AddTorrent::from_url(input)
+            } else {
+                match AddTorrent::from_local_filename(&input) {
+                    Ok(add) => add,
+                    Err(err) => {
+                        tracing::error!("failed to read torrent file {input:?}: {err:#}");
+                        return;
                     }
                 }
-                urls
-            },
-            files,
-        };
+            };
 
-        let stats = TorrentStats {
-            downloaded: 0,
-            uploaded: 0,
-            download_rate: 0,
-            upload_rate: 0,
-            progress: 0.0,
-            peers: 0,
-            seeds: 0,
-        };
-
-        let handle = TorrentHandle {
-            info: torrent_info.clone(),
-            stats,
-            paused: false,
-        };
-
-        self.torrents.insert(info_hash.clone(), handle);
-
-        // Send event
-        let _ = self
-            .event_sender
-            .send(TorrentEvent::Added(info_hash.clone(), torrent_info));
-
-        Ok(info_hash)
+            if let Err(err) = session.add_torrent(add, None).await {
+                tracing::error!("failed to add torrent: {err:#}");
+            }
+        });
     }
 
     /// Pause a torrent by its info hash.
-    pub fn pause_torrent(&mut self, info_hash: &str) -> Result<(), String> {
-        if let Some(handle) = self.torrents.get_mut(info_hash) {
-            handle.paused = true;
-            let _ = self
-                .event_sender
-                .send(TorrentEvent::Paused(info_hash.to_string()));
-            Ok(())
-        } else {
-            Err("Torrent not found".to_string())
+    pub fn pause(&self, info_hash: &str) {
+        if let Some((_, handle)) = self.find(info_hash) {
+            let session = self.session.clone();
+            self.runtime.spawn(async move {
+                if let Err(err) = session.pause(&handle).await {
+                    tracing::warn!("failed to pause torrent: {err:#}");
+                }
+            });
         }
     }
 
     /// Resume a paused torrent by its info hash.
-    pub fn resume_torrent(&mut self, info_hash: &str) -> Result<(), String> {
-        if let Some(handle) = self.torrents.get_mut(info_hash) {
-            handle.paused = false;
-            let _ = self
-                .event_sender
-                .send(TorrentEvent::Resumed(info_hash.to_string()));
-            Ok(())
-        } else {
-            Err("Torrent not found".to_string())
+    pub fn resume(&self, info_hash: &str) {
+        if let Some((_, handle)) = self.find(info_hash) {
+            let session = self.session.clone();
+            self.runtime.spawn(async move {
+                if let Err(err) = session.unpause(&handle).await {
+                    tracing::warn!("failed to resume torrent: {err:#}");
+                }
+            });
         }
     }
 
-    /// Remove a torrent by its info hash.
-    pub fn remove_torrent(&mut self, info_hash: &str) -> Result<(), String> {
-        if self.torrents.remove(info_hash).is_some() {
-            Ok(())
-        } else {
-            Err("Torrent not found".to_string())
-        }
+    /// Remove a torrent by its info hash. Downloaded files are left on disk.
+    pub fn remove(&self, info_hash: &str) {
+        let Some((id, _)) = self.find(info_hash) else {
+            return;
+        };
+
+        let session = self.session.clone();
+        self.runtime.spawn(async move {
+            if let Err(err) = session.delete(TorrentIdOrHash::from(id), false).await {
+                tracing::warn!("failed to remove torrent: {err:#}");
+            }
+        });
     }
 
-    /// Start the periodic update loop for torrent statistics and progress.
-    pub async fn start_update_loop(&mut self) {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
+    /// Return a snapshot of every torrent the session is managing, ordered by
+    /// insertion so the UI list stays stable across ticks.
+    pub fn snapshot(&self) -> Vec<TorrentView> {
+        let mut views: Vec<(TorrentId, TorrentView)> = self.session.with_torrents(|torrents| {
+            torrents
+                .map(|(id, handle)| (id, view_from_handle(handle)))
+                .collect()
+        });
 
-        loop {
-            interval.tick().await;
+        views.sort_by_key(|(id, _)| *id);
+        views.into_iter().map(|(_, view)| view).collect()
+    }
 
-            // Update stats for all active torrents
-            for (info_hash, handle) in &mut self.torrents {
-                if !handle.paused && handle.stats.progress < 1.0 {
-                    // Simulate progress
-                    handle.stats.progress = (handle.stats.progress + 0.01).min(1.0);
-                    // Simulate some activity with simple incrementing values
-                    handle.stats.download_rate =
-                        (handle.stats.download_rate + 1024) % (1024 * 1024);
-                    handle.stats.upload_rate = (handle.stats.upload_rate + 512) % (1024 * 512);
-                    handle.stats.peers = (handle.stats.peers % 50) + 1;
-                    handle.stats.seeds = (handle.stats.seeds % 20) + 1;
-                    handle.stats.downloaded =
-                        (handle.info.size as f32 * handle.stats.progress) as u64;
-
-                    let _ = self.event_sender.send(TorrentEvent::Progress(
-                        info_hash.clone(),
-                        handle.stats.clone(),
-                    ));
-
-                    if handle.stats.progress >= 1.0 {
-                        let _ = self
-                            .event_sender
-                            .send(TorrentEvent::Completed(info_hash.clone()));
-                    }
+    /// Find a torrent's `(id, handle)` by its info hash.
+    fn find(&self, info_hash: &str) -> Option<(TorrentId, Handle)> {
+        self.session.with_torrents(|torrents| {
+            for (id, handle) in torrents {
+                if handle.info_hash().as_string() == info_hash {
+                    return Some((id, handle.clone()));
                 }
             }
-        }
+            None
+        })
     }
+}
 
-    /// Extract the info hash from a magnet URL.
-    fn extract_info_hash(&self, url: &Url) -> Result<String, String> {
-        // Extract info hash from magnet URL
-        for (key, value) in url.query_pairs() {
-            if key == "xt" && value.starts_with("urn:btih:") {
-                return Ok(value.strip_prefix("urn:btih:").unwrap().to_string());
+/// Build a [`TorrentView`] from a live librqbit torrent handle.
+fn view_from_handle(handle: &Handle) -> TorrentView {
+    let stats = handle.stats();
+    let info_hash = handle.info_hash().as_string();
+    let name = handle.name().unwrap_or_else(|| info_hash.clone());
+
+    let progress = if stats.total_bytes > 0 {
+        (stats.progress_bytes as f32 / stats.total_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let (download_rate, upload_rate, peers) = match &stats.live {
+        Some(live) => (
+            mibps_to_bytes(live.download_speed.mbps),
+            mibps_to_bytes(live.upload_speed.mbps),
+            live.snapshot.peer_stats.live as u32,
+        ),
+        None => (0, 0, 0),
+    };
+
+    let state = match stats.state {
+        TorrentStatsState::Initializing => TorrentState::Initializing,
+        TorrentStatsState::Paused => TorrentState::Paused,
+        TorrentStatsState::Error => TorrentState::Error(stats.error.clone().unwrap_or_default()),
+        TorrentStatsState::Live => {
+            if stats.finished {
+                TorrentState::Seeding
+            } else {
+                TorrentState::Downloading
             }
         }
-        Err("No info hash found in magnet URL".to_string())
+    };
+
+    TorrentView {
+        info_hash,
+        name,
+        size: stats.total_bytes,
+        downloaded: stats.progress_bytes,
+        uploaded: stats.uploaded_bytes,
+        download_rate,
+        upload_rate,
+        progress,
+        peers,
+        state,
+    }
+}
+
+/// Returns true if `input` looks like a magnet link or a bare 40-char info hash.
+fn is_magnet_or_hash(input: &str) -> bool {
+    input.starts_with("magnet:") || (input.len() == 40 && input.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Convert librqbit's mebibytes-per-second speed into bytes per second.
+fn mibps_to_bytes(mibps: f64) -> u64 {
+    (mibps * 1024.0 * 1024.0).max(0.0) as u64
+}
+
+/// Build librqbit rate limits from the app config's KB/s limits.
+fn limits_from_config(config: &AppConfig) -> LimitsConfig {
+    LimitsConfig {
+        upload_bps: kbps_to_bps(config.upload_limit),
+        download_bps: kbps_to_bps(config.download_limit),
+    }
+}
+
+/// Convert an optional KB/s limit into librqbit's `Option<NonZeroU32>` bytes/s.
+/// `None` (or zero) means unlimited.
+fn kbps_to_bps(kbps: Option<u64>) -> Option<NonZeroU32> {
+    let bytes = kbps?.saturating_mul(1024).min(u32::MAX as u64) as u32;
+    NonZeroU32::new(bytes)
+}
+
+/// The default download directory, mirroring [`AppConfig`]'s default.
+#[allow(dead_code)]
+pub fn default_download_dir() -> PathBuf {
+    AppConfig::default().download_directory
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_magnet_links() {
+        assert!(is_magnet_or_hash(
+            "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"
+        ));
+    }
+
+    #[test]
+    fn recognizes_bare_info_hash() {
+        // A 40-character hex string is a valid v1 info hash.
+        assert!(is_magnet_or_hash("cab507494d02ebb1178b38f2e9d7be299c86b862"));
+    }
+
+    #[test]
+    fn rejects_plain_file_paths() {
+        assert!(!is_magnet_or_hash("/home/user/ubuntu.torrent"));
+        assert!(!is_magnet_or_hash("relative/path.torrent"));
+        // Right length but not hex.
+        assert!(!is_magnet_or_hash("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"));
+    }
+
+    #[test]
+    fn converts_speed_to_bytes() {
+        // 1 MiB/s -> 1024 * 1024 bytes/s.
+        assert_eq!(mibps_to_bytes(1.0), 1024 * 1024);
+        assert_eq!(mibps_to_bytes(0.0), 0);
+        // Negative (shouldn't happen) is clamped to zero rather than wrapping.
+        assert_eq!(mibps_to_bytes(-5.0), 0);
+    }
+
+    #[test]
+    fn converts_kbps_limits_to_bps() {
+        // 100 KB/s -> 102400 bytes/s.
+        assert_eq!(kbps_to_bps(Some(100)).map(|n| n.get()), Some(102_400));
+        // Unlimited stays unlimited.
+        assert_eq!(kbps_to_bps(None), None);
+        // Zero is treated as unlimited (NonZeroU32::new(0) == None).
+        assert_eq!(kbps_to_bps(Some(0)), None);
     }
 }

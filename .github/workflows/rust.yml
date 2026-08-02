@@ -15,9 +15,26 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Install system dependencies
-      run: sudo apt-get install -y libxkbcommon-dev
     - uses: actions/checkout@v4
+    - name: Install system dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          libxkbcommon-dev \
+          libwayland-dev \
+          libfontconfig1-dev \
+          libfreetype6-dev \
+          libexpat1-dev
+    - name: Cache cargo registry and build
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-
     - name: Build
       run: cargo build --verbose
     - name: Run tests
